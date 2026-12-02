@@ -290,16 +290,20 @@ class ShapesSpatialIndex:
         storage_options: dict[str, Any] | None = None,
     ) -> None:
         from spatialdata._io.spatial_index._read import _resolve
-        from spatialdata._io.spatial_index._sidecar import read_metadata
+        from spatialdata._io.spatial_index._metadata import SPATIAL_INDEX_KEY, SpatialIndexMetadata
 
         self.url, self.fs = _resolve(path, storage_options)
         self.storage_options = storage_options
         self.path = Path(path) if self.fs is None else None
         g = self._open(self.url)
-        self.metadata, _ = read_metadata(self.url, self.fs)
-        self.offsets = g["spatial"]["tile_offsets"]["0"]
+        # the metadata is in the attributes of the group just opened: no second read of zarr.json
+        if SPATIAL_INDEX_KEY not in g.attrs:
+            raise ValueError(f"{self.url} has no {SPATIAL_INDEX_KEY} metadata.")
+        self.metadata = SpatialIndexMetadata.from_dict(dict(g.attrs[SPATIAL_INDEX_KEY]))
+        spatial = g["spatial"]  # opened once
+        self.offsets = spatial["tile_offsets"]["0"]
         # small (one box per tile): read whole, once
-        self.tile_bounds = np.asarray(g["spatial"]["tile_bounds"]["0"][:], dtype=np.float64)
+        self.tile_bounds = np.asarray(spatial["tile_bounds"]["0"][:], dtype=np.float64)
         f = f"{self.url}/spatial/shapes.parquet"
         self.table = _ParquetTable([Path(f)] if self.fs is None else [f], None, self.fs)
         if table_path is None and self.metadata.table is not None:
@@ -310,8 +314,9 @@ class ShapesSpatialIndex:
 
     def _open(self, url: str) -> zarr.Group:
         if self.fs is None:
-            return zarr.open_group(Path(url), mode="r")
-        return zarr.open_group(url, mode="r", storage_options=self.storage_options)
+            return zarr.open_group(Path(url), mode="r", zarr_format=3)
+        # zarr_format=3: no probing of the Zarr v2 files (.zgroup, .zattrs, .zmetadata)
+        return zarr.open_group(url, mode="r", zarr_format=3, storage_options=self.storage_options)
 
     @property
     def table_group(self) -> zarr.Group:

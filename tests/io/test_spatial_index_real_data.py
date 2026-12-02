@@ -20,8 +20,10 @@ pytestmark = pytest.mark.skipif(ROOT is None, reason="set SPATIALDATA_SPATIAL_IN
 def _elements() -> list[Path]:
     if ROOT is None:
         return []
-    # stores of the current format (older experimental stores have no p_bits)
-    return sorted(p.parent for p in Path(ROOT).glob("*.zarr/points/*/zarr.json") if '"p_bits"' in p.read_text())
+    # stores of the current format (the version ends with the storage format)
+    return sorted(
+        p.parent for p in Path(ROOT).glob("*.zarr/points/*/zarr.json") if '"0.1.0-draft+' in p.read_text()
+    )
 
 
 @pytest.mark.parametrize("element", _elements(), ids=lambda p: f"{p.parents[1].name}/{p.name}")
@@ -33,7 +35,7 @@ def test_real_data_queries(element):
     lv0 = md.levels[0]
     rng = np.random.default_rng(0)
     extent = (np.asarray(lv0.tile_size) * np.asarray(lv0.grid_shape))[:2]
-    fk = md.feature_keys[0] if md.feature_keys else None
+    fk = md.feature_key
     for _ in range(3):
         lo = np.asarray(lv0.origin[:2]) + rng.uniform(0.2, 0.7, 2) * extent
         hi = lo + 3 * np.asarray(lv0.tile_size[:2])
@@ -43,7 +45,7 @@ def test_real_data_queries(element):
         inside = allpts[(allpts.x >= lo[0]) & (allpts.x <= hi[0]) & (allpts.y >= lo[1]) & (allpts.y <= hi[1])]
         for level in range(md.n_levels):
             q = index.query(lo, hi, level=level, columns=["x", "y"])
-            assert len(q) == int((inside[P_COLUMN].astype(float) < md.levels[level].P * 2**md.p_bits).sum())
+            assert len(q) == int((inside[P_COLUMN].astype(float) < md.levels[level].P * 2**16).sum())
         if fk:
             gene = str(inside[fk].value_counts().index[0])
             a = index.query(lo, hi, features=[gene], use_feature_index=True, columns=["x", "y"])

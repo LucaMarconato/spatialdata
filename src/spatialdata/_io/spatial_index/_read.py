@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import zarr
 
-from spatialdata._io.spatial_index._metadata import P_COLUMN
+from spatialdata._io.spatial_index._metadata import P_COLUMN, P_SCALE
 from spatialdata._io.spatial_index._zarr_df import read_zarr_df, zarr_df_columns, zarr_df_n_rows
 
 
@@ -144,8 +144,7 @@ class _ZarrTable:
             return read_zarr_df(self.group, int(starts[0]), int(stops[0]), columns)
         if len(starts) == 0:
             return read_zarr_df(self.group, 0, 0, columns)
-        rows = np.concatenate([np.arange(a, b) for a, b in zip(starts, stops, strict=True)])
-        return read_zarr_df(self.group, columns=columns, rows=rows)
+        return read_zarr_df(self.group, columns=columns, ranges=(starts, stops))
 
     def categories(self, column: str) -> list[str]:
         names = self.columns
@@ -173,7 +172,9 @@ class PointsSpatialIndex:
             else zarr.open_group(self.url, mode="r", storage_options=storage_options)
         )
         self.metadata, self.parquet_sidecar = read_metadata(self.url, self.fs)
-        self.storage: Literal["parquet", "zarr"] = "parquet" if self.parquet_sidecar is not None else "zarr"
+        # the storage format, from the suffix of the version (RFC 3, "Metadata")
+        self.storage: Literal["parquet", "zarr"] = self.metadata.storage
+        self.last_used_feature_index = False
         self._tables: dict[str | None, _ParquetTable | _ZarrTable] = {}
         self._offsets_cache: dict[tuple[str | None, int], Any] = {}
         self._categories: dict[str, list[str]] = {}
@@ -181,29 +182,36 @@ class PointsSpatialIndex:
     # --- tables and offsets ---------------------------------------------------------------------------------------
     @staticmethod
     def _order_key(feature_key: str | None) -> str:
-        return "spatial" if feature_key is None else f"feature/{feature_key}"
+        # the tile-major table is under spatial/, the feature-major table (of the feature_key column) under feature/
+        return "spatial" if feature_key is None else "feature"
 
-    def _order_group(self, feature_key: str | None) -> zarr.Group:
-        g = self.group
-        for part in self._order_key(feature_key).split("/"):
-            g = g[part]
-        return g
+    def _check_feature_key(self, feature_key: str | None) -> None:
+        if feature_key is not None and feature_key != self.metadata.feature_key:
+            raise ValueError(
+                f"No feature-major table for {feature_key!r}; the feature_key of the element is "
+                f"{self.metadata.feature_key!r}."
+            )
 
     def table(self, feature_key: str | None = None) -> _ParquetTable | _ZarrTable:
+        """The tile-major table (``feature_key=None``) or the feature-major table."""
+        self._check_feature_key(feature_key)
         if feature_key not in self._tables:
+            group = self.group[self._order_key(feature_key)]
             if self.storage == "parquet":
                 assert self.parquet_sidecar is not None
                 entry = self.parquet_sidecar["tables"][self._order_key(feature_key)]
                 files = [self.path / f for f in entry["files"]] if self.fs is None else [f"{self.url}/{f}" for f in entry["files"]]
                 self._tables[feature_key] = _ParquetTable(files, np.asarray(entry["first_row"], dtype=np.int64), self.fs)
             else:
-                self._tables[feature_key] = _ZarrTable(self._order_group(feature_key)["points"])
+                self._tables[feature_key] = _ZarrTable(group["points"])
         return self._tables[feature_key]
 
     def _offsets(self, feature_key: str | None, level: int) -> Any:
+        """``spatial/tile_offsets/<level>`` or ``feature/feature_offsets/<level>``."""
         key = (feature_key, level)
         if key not in self._offsets_cache:
-            self._offsets_cache[key] = self._order_group(feature_key)["tile_offsets"][str(level)]
+            name = "tile_offsets" if feature_key is None else "feature_offsets"
+            self._offsets_cache[key] = self.group[self._order_key(feature_key)][name][str(level)]
         return self._offsets_cache[key]
 
     @cached_property
@@ -214,12 +222,12 @@ class PointsSpatialIndex:
         """The global categories of a feature column (the codes of the feature index index this list)."""
         if feature_key not in self._categories:
             entry = None
-            if self.parquet_sidecar is not None:
-                entry = self.parquet_sidecar["tables"].get(self._order_key(feature_key))
+            if self.parquet_sidecar is not None and feature_key == self.metadata.feature_key:
+                entry = self.parquet_sidecar["tables"].get("feature")
             if entry is not None and "categories" in entry:
                 self._categories[feature_key] = [str(v) for v in entry["categories"]]
             else:
-                t = self.table(feature_key if feature_key in self.metadata.feature_keys else None)
+                t = self.table(feature_key if feature_key == self.metadata.feature_key else None)
                 self._categories[feature_key] = t.categories(feature_key)
         return self._categories[feature_key]
 
@@ -239,9 +247,17 @@ class PointsSpatialIndex:
         return lo, hi
 
     def tile_ranges(
-        self, box_min: Sequence[float] | None = None, box_max: Sequence[float] | None = None, level: int = 0
+        self,
+        box_min: Sequence[float] | None = None,
+        box_max: Sequence[float] | None = None,
+        level: int = 0,
+        budget: float | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
-        """Row ranges of the tile-major table for the tiles in view, bands L..level."""
+        """Row ranges of the tile-major table for the tiles in view, bands L..level.
+
+        With ``budget``, only about the first rows of each tile of band ``level`` with p < budget (their number
+        estimated from the uniform p).
+        """
         lo, hi = self._box(box_min, box_max)
         starts, stops = [], []
         for band in range(self.metadata.L, level - 1, -1):
@@ -250,8 +266,15 @@ class PointsSpatialIndex:
                 continue
             O = self._offsets(None, band)
             o = O.get_coordinate_selection(np.concatenate([tiles, tiles + 1])).astype(np.int64)
-            starts.append(o[: len(tiles)])
-            stops.append(o[len(tiles) :])
+            a, b = o[: len(tiles)], o[len(tiles) :]
+            if budget is not None and band == level:
+                # band l holds the points with P(l + 1) <= p < P(l), sorted by p
+                P_hi = self.metadata.levels[band].P
+                P_lo = self.metadata.levels[band + 1].P if band < self.metadata.L else 0.0
+                frac = min(1.0, max(0.0, (budget - P_lo) / (P_hi - P_lo)))
+                b = a + np.ceil((b - a) * frac).astype(np.int64)
+            starts.append(a)
+            stops.append(b)
         if not starts:
             return np.empty(0, np.int64), np.empty(0, np.int64)
         return np.concatenate(starts), np.concatenate(stops)
@@ -283,47 +306,24 @@ class PointsSpatialIndex:
             total += float(np.sum(n * np.prod(np.minimum(overlap, 1.0), axis=1)))
         return total
 
-    def feature_ranges(
-        self,
-        feature_key: str,
-        codes: Sequence[int],
-        box_min: Sequence[float] | None = None,
-        box_max: Sequence[float] | None = None,
-        level: int = 0,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Row ranges of the feature-major table of ``feature_key`` for the given feature codes and tiles in view."""
-        lo, hi = self._box(box_min, box_max)
+    def feature_ranges(self, codes: Sequence[int], level: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """Row ranges of the feature-major table for the given feature codes, bands L..level.
+
+        The rows of level l of feature g are [F[g], E(l)[g]), with F = ``feature_offsets/0`` and
+        E(l) = ``feature_offsets/<l>`` (E(0)[g] = F[g + 1]). The ranges cover the whole dataset: the caller filters
+        the points by the view.
+        """
         codes = np.asarray(sorted(set(int(c) for c in codes)), dtype=np.int64)
-        starts, stops = [], []
-        full_view = box_min is None and box_max is None
-        for band in range(self.metadata.L, level - 1, -1):
-            O = self._offsets(feature_key, band)
-            ptr = O["feature_ptr"]
-            ro = O["row_offsets"]
-            p0 = ptr.get_coordinate_selection(codes).astype(np.int64)
-            p1 = ptr.get_coordinate_selection(codes + 1).astype(np.int64)
-            if full_view:
-                # whole (feature, band) ranges: from the first entry to the end entry of each feature
-                starts.append(ro.get_coordinate_selection(p0 + codes).astype(np.int64))
-                stops.append(ro.get_coordinate_selection(p1 + codes).astype(np.int64))
-                continue
-            tiles = self.metadata.levels[band].tiles_in_box(lo, hi)
-            if len(tiles) == 0:
-                continue
-            tile_ids = O["tile_ids"]
-            for c, a, b in zip(codes, p0, p1, strict=True):
-                if b == a:
-                    continue
-                t = tile_ids[int(a) : int(b)]
-                hit = np.flatnonzero(np.isin(t, tiles, assume_unique=True))
-                if len(hit) == 0:
-                    continue
-                offs = ro[int(a + c) : int(b + c) + 1].astype(np.int64)
-                starts.append(offs[hit])
-                stops.append(offs[hit + 1])
-        if not starts:
+        if len(codes) == 0:
             return np.empty(0, np.int64), np.empty(0, np.int64)
-        return np.concatenate(starts), np.concatenate(stops)
+        fk = self.metadata.feature_key
+        F = self._offsets(fk, 0)
+        starts = F.get_coordinate_selection(codes).astype(np.int64)
+        if level == 0:
+            stops = F.get_coordinate_selection(codes + 1).astype(np.int64)
+        else:
+            stops = self._offsets(fk, level).get_coordinate_selection(codes).astype(np.int64)
+        return starts, stops
 
     # --- queries --------------------------------------------------------------------------------------------------
     def query(
@@ -338,6 +338,7 @@ class PointsSpatialIndex:
         columns: Sequence[str] | None = None,
         use_feature_index: bool | None = None,
         exact: bool = True,
+        exact_budget: bool = True,
     ) -> pd.DataFrame:
         """Points in the box ``[box_min, box_max]`` (grid axes order) at a level, optionally with a budget.
 
@@ -350,40 +351,62 @@ class PointsSpatialIndex:
         features
             Keep only these values of ``feature_key``.
         feature_key
-            Feature column; default: the first of ``feature_keys`` or, if none, the element's feature key.
+            Feature column; default: the ``feature_key`` of the index.
         use_feature_index
-            Use the feature-major table (if any); default: when ``features`` is given.
+            Use the feature-major table; default (None): when ``features`` is given, the table exists, and it reads
+            fewer rows than the tile-major table (RFC 3, "Reading").
         exact
             Drop the points of the tiles in view that are outside the box.
+        exact_budget
+            With a budget: read the finest band in full and keep the points with ``p < budget``. Otherwise, read only
+            the first ``ceil(b n)`` rows of each range (RFC 3: on average the same points, without reading p).
         """
         md = self.metadata
         if budget is not None:
             level = md.coarsest_level_for_budget(budget)
-        if feature_key is None and md.feature_keys:
-            feature_key = md.feature_keys[0]
+        if feature_key is None:
+            feature_key = md.feature_key
         table_cols = self.table(None).columns
         cols = list(table_cols) if columns is None else list(columns)
-        need = list(dict.fromkeys(cols + list(md.axes) + ([P_COLUMN] if budget is not None else [])))
+        need = list(dict.fromkeys(cols + list(md.axes) + ([P_COLUMN] if budget is not None and exact_budget else [])))
         if features is not None:
             assert feature_key is not None
             need = list(dict.fromkeys(need + [feature_key]))
-        if use_feature_index is None:
-            use_feature_index = features is not None and feature_key in md.feature_keys
-        if use_feature_index:
-            assert features is not None and feature_key is not None
-            cats = self.categories(feature_key)
+        has_feature_table = feature_key is not None and feature_key == md.feature_key
+        f_ranges = None
+        if features is not None and has_feature_table and use_feature_index is not False:
+            cats = self.categories(feature_key)  # type: ignore[arg-type]
             lut = {c: i for i, c in enumerate(cats)}
             codes = [lut[f] for f in features if f in lut]
-            starts, stops = self.feature_ranges(feature_key, codes, box_min, box_max, level)
+            f_ranges = self.feature_ranges(codes, level)
+        t_ranges = None
+        if use_feature_index is None:
+            use_feature_index = False
+            if f_ranges is not None and box_min is None and box_max is None:
+                # the whole dataset: the rows of the selected features are always fewer (no need to read the offsets)
+                use_feature_index = True
+            elif f_ranges is not None:
+                t_ranges = self.tile_ranges(box_min, box_max, level)
+                use_feature_index = int(np.sum(f_ranges[1] - f_ranges[0])) < int(np.sum(t_ranges[1] - t_ranges[0]))
+        self.last_used_feature_index = bool(use_feature_index)
+        if use_feature_index:
+            assert f_ranges is not None, "use_feature_index needs features and a feature-major table"
+            starts, stops = f_ranges
+            if budget is not None and not exact_budget:
+                # the rows of each feature are sorted by p: those with p < b are about the first n b / P(l)
+                frac = budget / md.levels[level].P
+                stops = starts + np.ceil((stops - starts) * frac).astype(np.int64)
             data = self.table(feature_key).read_ranges(starts, stops, need)
         else:
-            starts, stops = self.tile_ranges(box_min, box_max, level)
+            if t_ranges is None or (budget is not None and not exact_budget):
+                t_ranges = self.tile_ranges(box_min, box_max, level, budget=None if exact_budget else budget)
+            starts, stops = t_ranges
             data = self.table(None).read_ranges(starts, stops, need)
         df = data.to_pandas() if isinstance(data, pa.Table) else data
         mask = np.ones(len(df), dtype=bool)
-        if budget is not None:
-            # p = k / 2**p_bits < budget
-            mask &= df[P_COLUMN].to_numpy().astype(np.float64) < budget * 2.0**md.p_bits
+        if budget is not None and exact_budget:
+            # p = k / 2**16 < budget
+            mask &= df[P_COLUMN].to_numpy().astype(np.float64) < budget * P_SCALE
         if features is not None and not use_feature_index:
             mask &= df[feature_key].isin(list(features)).to_numpy()
         if exact and (box_min is not None or box_max is not None):

@@ -40,7 +40,7 @@ from spatialdata._io.spatial_index import PointsSpatialIndex, write_points_with_
 
 DATA = Path("/Volumes/Scratch/tiled-index-data")
 SOURCE = DATA / "spatialdata_db_atera_kidney.zarr"  # points, shapes and table downloaded from spatialdata-db
-OUT = DATA / "kidney.zarr"
+OUT = DATA / "kidney_v3.zarr"
 """),
     md("## The SpatialData object as distributed"),
     code("""
@@ -72,7 +72,7 @@ if not OUT.exists():
 Both formats of RFC 3: Parquet (points format 0.3, the default) and Zarr (0.3-experimental), with the same layout.
 The grid has all the axes of the points (x, y and a single tile along z); the tile size is chosen so that the
 median non-empty tile of level 0 holds about 10,000 points; the levels follow the merge rule and the default rates;
-p is stored as 16-bit integers; Parquet row groups hold several tiles (at least 250,000 rows).
+p is stored as 16-bit integers ($p = k / 2^{16}$); Parquet row groups hold several tiles (at least 250,000 rows).
 
 The builder works out of core: it reads the points partition by partition, scatters them to temporary buckets and
 sorts each bucket in memory.
@@ -96,7 +96,7 @@ index = PointsSpatialIndex(OUT / "points" / "transcripts_parquet")
 md = index.metadata
 for l, lv in enumerate(md.levels):
     print(l, "tile", [round(s, 1) for s in lv.tile_size], "grid", lv.grid_shape, "P", round(lv.P, 6))
-print("p_bits", md.p_bits)
+print("version", md.version, "feature_key", md.feature_key)
 """),
     md("The element reads as a normal points element (tile-major order, with the extra column `__spatialdata_p__`):"),
     code("""
@@ -130,21 +130,22 @@ plt.show()
 """),
     md("## Reading genes: feature-major vs tile-major"),
     code("""
-counts = index.feature_ranges("feature_name", range(len(index.categories("feature_name"))))
-s, e = counts
 cats = index.categories("feature_name")
-per_gene = (e - s).reshape(md.n_levels, len(cats)).sum(axis=0)
+s, e = index.feature_ranges(range(len(cats)))  # from feature_offsets/0: the rows of each gene
+per_gene = e - s
 rare = cats[int(np.argsort(per_gene)[len(cats) // 10])]
 common = cats[int(np.argmax(per_gene))]
 print("rare:", rare, per_gene[cats.index(rare)], "common:", common, per_gene[cats.index(common)])
 """),
     code("""
 for gene in [rare, common]:
-    for use_feature_index in [True, False]:
+    for use_feature_index in [True, False, None]:  # None: the table that reads fewer rows (RFC 3, "Reading")
         t0 = time.time()
         df = index.query(center - 1000, center + 1000, features=[gene], use_feature_index=use_feature_index,
                          columns=["x", "y", "feature_name"])
-        print(f"{gene:>12} feature-major={use_feature_index!s:5} {len(df):>9,} points {time.time() - t0:6.2f} s")
+        used = "feature" if index.last_used_feature_index else "tile"
+        print(f"{gene:>12} use_feature_index={use_feature_index!s:5} ({used}-major) {len(df):>9,} points "
+              f"{time.time() - t0:6.2f} s")
 """),
     md("""
 ## Without an index
@@ -194,9 +195,10 @@ shapes = [
 # Tiled shapes and their table (RFC 4) on the Atera kidney dataset
 
 [RFC 4](https://spatialdata-spec.scverse.org/rfcs/0004-tiled-shapes.html) sorts the cells by the tile of their
-centroid, on a grid of their own nested with the grid of the points, writes the geometry as GeoArrow, and stores the expression matrix as
-CSR and CSC. This notebook adds this index to the cells of the store made in the points notebook
-(`kidney_tiled.zarr`), reorders the table to the order of the cells, and reads cells and gene values by region.
+centroid, on a grid of their own, records the bounding box of the cells of each tile (`tile_bounds/0`), writes the
+geometry as GeoArrow in a single Parquet file, and stores the expression matrix as CSR and CSC. This notebook adds
+this index to the cells of the store made in the points notebook (`kidney_v3.zarr`), reorders the table to the order
+of the cells, and reads cells and gene values by region.
 """),
     code("""
 import time
@@ -211,7 +213,7 @@ import spatialdata as sd
 from spatialdata._io.spatial_index import PointsSpatialIndex, ShapesSpatialIndex, build_shapes_spatial_index
 
 DATA = Path("/Volumes/Scratch/tiled-index-data")
-OUT = DATA / "kidney.zarr"
+OUT = DATA / "kidney_v3.zarr"
 sdata = sd.read_zarr(OUT)
 sdata
 """),
@@ -222,9 +224,9 @@ print("layers already present in spatialdata-db:", list(table.layers))
 """),
     md("""
 spatialdata-db already ships a CSC copy (`layers["csc_counts"]`); RFC 4 names it `X_csc`. The builder writes
-`X_csc` (and leaves `csc_counts`) and reorders the rows of the table to the order of the cells. Its grid is nested
-with the grid of the transcripts: a power of 2 times their tile size, the smallest one where more than half of the
-cells lie within the tile of their centroid (RFC 4, "When to use it").
+`X_csc` (and leaves `csc_counts`) and reorders the rows of the table to the order of the cells. Its grid is its
+own: the smallest tile size where more than half of the cells lie within the tile of their centroid (RFC 4, "When
+to use it").
 
 RFC 4 applies to a table that annotates the shapes. In this dataset the table annotates the cell *labels*
 (`region="cell_labels"`, `instance_key="label_id"`), and the boundaries are matched through the column `cell_id`:
@@ -241,15 +243,17 @@ if "spatial_index" not in zarr.open_group(OUT / "shapes" / "cell_boundaries").at
     sdata.delete_element_from_disk("table")
     sdata.write_element("table")
     t0 = time.time()
-    build_shapes_spatial_index(sdata, "cell_boundaries", table_name="table", nest_with_points="transcripts_parquet")
+    build_shapes_spatial_index(sdata, "cell_boundaries", table_name="table")
     print(f"{time.time() - t0:.0f} s")
 index = ShapesSpatialIndex(OUT / "shapes" / "cell_boundaries", OUT / "tables" / "table")
-print(index.metadata.levels[0], "margin", index.margin, "within tile", index.metadata.extra["fraction_within_tile"])
+print(index.metadata.levels[0], "within tile", index.metadata.extra["fraction_within_tile"])
+b = index.tile_bounds
+spill = np.nanmax(np.abs(b - b.mean(axis=1, keepdims=True)), axis=(1, 2))  # half the size of the bounds of each tile
+print("tiles", len(b), "empty", int(np.isnan(b[:, 0, 0]).sum()), "largest half-size of the bounds", np.nanmax(spill))
 """),
     md("""
-The grid is the one of the transcripts, so one tile request can load both. Note the margin: the largest overhang of
-a cell outside its tile is about 30 um, 4-5 tiles of 6.7 um, so every box query is grown by that much (RFC 4 takes
-the maximum over all the shapes; one large cell sets it for all).
+A query keeps the tiles whose bounds (`tile_bounds/0`) meet the box: a large cell enlarges only the bounds of its
+own tile, so it does not make every query read more.
 """),
     code("""
 pts = PointsSpatialIndex(OUT / "points" / "transcripts_parquet")

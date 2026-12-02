@@ -10,7 +10,6 @@ from anndata import AnnData
 from scipy import sparse
 
 from spatialdata import SpatialData, build_points_spatial_index, build_shapes_spatial_index, read_zarr
-from spatialdata._io.spatial_index import PointsSpatialIndex
 from spatialdata.models import PointsModel, ShapesModel, TableModel
 
 
@@ -47,17 +46,17 @@ def test_build_shapes_index(sdata_cells):
     original = sdata["cells"].copy()
     original_table = sdata["table"].copy()
     build_points_spatial_index(sdata, "transcripts", target_points_per_tile=500)
-    grid_pts = PointsSpatialIndex(path / "points" / "transcripts").metadata.levels[0]
-    index = build_shapes_spatial_index(sdata, "cells", table_name="table", nest_with_points="transcripts")
+    index = build_shapes_spatial_index(sdata, "cells", table_name="table")
     md = index.metadata
-    # a grid nested with the points: a power of 2 times their tile size, origin aligned to their tiles
-    ratio = md.levels[0].tile_size[0] / grid_pts.tile_size[0]
-    assert ratio >= 1 and float(np.log2(ratio)).is_integer()
-    shift = (np.asarray(grid_pts.origin[:2]) - np.asarray(md.levels[0].origin)) / grid_pts.tile_size[0]
-    assert np.allclose(shift, np.round(shift))
     assert md.extra["fraction_within_tile"] >= 0.5
-    assert md.margin is not None and md.table == "table"
-    assert zarr.open_group(path / "shapes" / "cells").attrs["spatialdata_attrs"]["version"] == "0.4"
+    assert md.table == "table" and md.version == "0.1.0-draft+parquet" and md.levels[0].P is None
+    attrs = zarr.open_group(path / "shapes" / "cells").attrs.asdict()
+    assert attrs["spatialdata_attrs"]["version"] == "0.4"
+    assert "P" not in attrs["spatial_index"]["levels"][0] and "margin" not in attrs["spatial_index"]
+    element = path / "shapes" / "cells"
+    # a single file, no Parquet sidecar
+    assert (element / "spatial" / "shapes.parquet").is_file()
+    assert not (element / "spatial_index.parquet.json").exists()
 
     sdata2 = read_zarr(path)
     cells = sdata2["cells"]
@@ -67,6 +66,16 @@ def test_build_shapes_index(sdata_cells):
     # rows sorted by tile of the centroid
     tiles = md.levels[0].tile_ids(shapely.get_coordinates(shapely.centroid(cells.geometry.to_numpy())))
     assert np.all(np.diff(tiles) >= 0)
+    # tile_bounds/0: the bounding box of the shapes of each tile, NaN if empty
+    bounds = zarr.open_array(element / "spatial" / "tile_bounds" / "0")[:]
+    assert bounds.shape == (md.levels[0].n_tiles, 2, 2)
+    b = shapely.bounds(cells.geometry.to_numpy())
+    for t in np.unique(tiles)[:50]:
+        sel = tiles == t
+        np.testing.assert_allclose(bounds[t, 0], b[sel, :2].min(axis=0))
+        np.testing.assert_allclose(bounds[t, 1], b[sel, 2:].max(axis=0))
+    empty = np.setdiff1d(np.arange(md.levels[0].n_tiles), tiles)
+    assert np.isnan(bounds[empty]).all()
     # table rows in the same order as the shapes, X CSR and X_csc CSC with the same values
     table = sdata2["table"]
     np.testing.assert_array_equal(table.obs["cell_id"].to_numpy(), cells.index.to_numpy())

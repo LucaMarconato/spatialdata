@@ -3,7 +3,7 @@
 The points are read partition by partition (a dask dataframe), so the input never has to fit in memory:
 
 1. pass A: bounding box and a fine histogram of the coordinates, to choose the grid (origin, tile size, levels);
-2. pass B: the priority p = k / 2**p_bits of each point, its band and its tile; the number of points per (band,
+2. pass B: the priority p = k / 2**16 of each point, its band and its tile; the number of points per (band,
    tile), which gives the tile index, and per (feature, band), which plans the feature-major order;
 3. pass C: each partition is scattered to buckets, contiguous ranges of rows of each order, in temporary Parquet files;
 4. pass D: each bucket is sorted in memory and written to the final table (Parquet or Zarr), with its offsets.
@@ -12,8 +12,8 @@ Layout (the same in both formats)::
 
     <element>/spatial/points.parquet/ | spatial/points/      tile-major table
     <element>/spatial/tile_offsets/<l>                       tile index
-    <element>/feature/<key>/points.parquet/ | points/        feature-major table
-    <element>/feature/<key>/tile_offsets/<l>/{feature_ptr, tile_ids, row_offsets}   feature index (sparse, CSR)
+    <element>/feature/points.parquet/ | feature/points/      feature-major table (by the feature_key column)
+    <element>/feature/feature_offsets/<l>                    feature index (F for l = 0, E(l) for l >= 1)
     <element>/spatial_index.parquet.json                     Parquet only: part files, first rows, categories
 """
 
@@ -39,23 +39,26 @@ import pyarrow.parquet as pq
 import zarr
 
 from spatialdata._io.spatial_index._metadata import (
-    DEFAULT_P_BITS,
     P_COLUMN,
+    P_DTYPE,
+    P_SCALE,
     LevelGrid,
     SpatialIndexMetadata,
     Storage,
     merge_rule,
-    min_p_bits,
-    p_dtype,
+    versioned,
 )
 from spatialdata._io.spatial_index._zarr_df import ZarrDataFrameWriter
 
 logger = logging.getLogger(__name__)
 
 _G = "__sd_g__"  # temporary column: global (band, tile) id
-_K = "__sd_k__"  # temporary column: k of p = k / 2**p_bits (sorts like p)
+_K = "__sd_k__"  # temporary column: k of p = k / 2**16 (sorts like p)
 
 SPATIAL = "spatial"
+FEATURE = "feature"
+# the smallest P of the default levels: the merge rule stops there (RFC 3: P >= 2**-16; a few tiles are left)
+DEFAULT_MIN_P = 2.0**-12
 
 
 @dataclass
@@ -96,12 +99,11 @@ def _partition(points: dd.DataFrame, i: int, columns: Sequence[str] | None = Non
     return df.reset_index(drop=True)
 
 
-def _k(points_part: pd.DataFrame, seed: int, part_index: int, p_bits: int, source_p_bits: int | None) -> np.ndarray:
-    """k of p = k / 2**p_bits for each point (uint32 in memory); an existing p is kept (RFC 3, "Priority").
+def _k(points_part: pd.DataFrame, seed: int, part_index: int) -> np.ndarray:
+    """k of p = k / 2**16 for each point (uint32 in memory); an existing p is kept (RFC 3, "Priority").
 
-    An existing column of floats p is converted with k = floor(p * 2**p_bits); an existing column of integer codes
-    with ``source_p_bits`` bits is shifted to ``p_bits`` bits. Both keep the order of p, and the bands of the default
-    rates (powers of 2) as long as p_bits is large enough for them.
+    An existing uint16 column is kept as is; an existing column of floats p in [0, 1) is converted with
+    k = floor(p * 2**16), which keeps the order of p.
     """
     if P_COLUMN in points_part.columns:
         col = points_part[P_COLUMN].to_numpy()
@@ -109,13 +111,12 @@ def _k(points_part: pd.DataFrame, seed: int, part_index: int, p_bits: int, sourc
             p = col.astype(np.float64)
             if np.any(p < 0) or np.any(p >= 1):
                 raise ValueError(f"Column {P_COLUMN} must be in [0, 1).")
-            return np.floor(p * 2.0**p_bits).astype(np.uint32)
-        src = source_p_bits or (16 if col.dtype == np.uint16 else 24)
-        k = col.astype(np.uint64)
-        k = k >> np.uint64(src - p_bits) if src >= p_bits else k << np.uint64(p_bits - src)
-        return k.astype(np.uint32)
+            return np.floor(p * P_SCALE).astype(np.uint32)
+        if col.dtype != np.uint16:
+            raise ValueError(f"Column {P_COLUMN} must be uint16 (k of p = k / 2**16) or float, got {col.dtype}.")
+        return col.astype(np.uint32)
     rng = np.random.default_rng([seed, part_index])
-    return rng.integers(0, 2**p_bits, size=len(points_part), dtype=np.uint64).astype(np.uint32)
+    return rng.integers(0, 2**16, size=len(points_part), dtype=np.uint64).astype(np.uint32)
 
 
 def _bands_and_tiles(
@@ -264,8 +265,7 @@ def _plan(
     target_points_per_tile: int,
     n_levels: int | None,
     P: Sequence[float] | None,
-    p_bits: int | None,
-    source_p_bits: int | None,
+    storage: Storage,
     seed: int,
     n_workers: int,
 ) -> tuple[dd.DataFrame, _Plan]:
@@ -278,19 +278,15 @@ def _plan(
         if len(P) != len(levels):
             raise ValueError(f"P must have one entry per level ({len(levels)}), got {len(P)}.")
         levels = [LevelGrid(lv.origin, lv.tile_size, lv.grid_shape, float(p)) for lv, p in zip(levels, P, strict=True)]
-    if p_bits is None:
-        if n_levels is None and P is None:
-            # default: keep p in 16 bits and stop the merge rule at the coarsest level that 16 bits can represent
-            # (P(L) >= 2**(4 - 16)); the remaining levels hold a few tiles each, enough for an overview
-            levels = [lv for lv in levels if lv.P >= 2.0 ** (4 - DEFAULT_P_BITS)]
-            p_bits = DEFAULT_P_BITS
-        else:
-            p_bits = max(DEFAULT_P_BITS, min_p_bits(levels[-1].P))
+    if n_levels is None and P is None:
+        # default: stop the merge rule at P >= 2**-12, so that the coarsest level still holds 16 values of k per
+        # point drawn; the remaining levels hold a few tiles each, enough for an overview
+        levels = [lv for lv in levels if lv.P >= DEFAULT_MIN_P]
     md = SpatialIndexMetadata(
         axes=tuple(axes),
         levels=tuple(levels),
-        feature_keys=tuple(feature_keys),
-        p_bits=p_bits,
+        version=versioned(storage),
+        feature_key=feature_keys[0] if feature_keys else None,
         extra={"seed": seed},
     )
     md.validate()
@@ -306,7 +302,7 @@ def _plan(
     def count(i: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
         df = _partition(points, i, columns)
         coords = df[list(axes)].to_numpy(dtype=np.float64)
-        k = _k(df, seed, i, p_bits, source_p_bits)
+        k = _k(df, seed, i)
         rank, g = _bands_and_tiles(md, coords, k, band_base)
         cg = np.bincount(g, minlength=total)
         cfr = {}
@@ -421,8 +417,8 @@ class _OrderWriter:
         self.root = root
         self.table_dir = root_path / "points.parquet"
         self._lock = threading.Lock()
-        self.offsets_group = root.require_group("tile_offsets")
-        md = plan.metadata
+        # tile index (tile-major) or feature index (feature-major)
+        self.offsets_group = root.require_group("tile_offsets" if feature_key is None else "feature_offsets")
         if storage == "zarr":
             self.df_writer: ZarrDataFrameWriter | None = ZarrDataFrameWriter(
                 root.require_group("points"),
@@ -435,8 +431,6 @@ class _OrderWriter:
         else:
             self.df_writer = None
             self.table_dir.mkdir(parents=True, exist_ok=True)
-        # the sparse feature index, accumulated per band
-        self._sparse: dict[int, list[tuple[np.ndarray, np.ndarray, np.ndarray]]] = {lv: [] for lv in range(md.n_levels)}
 
     def write_tile_index(self) -> None:
         """Tile-major: offsets of every band follow from the counts."""
@@ -473,74 +467,25 @@ class _OrderWriter:
             # buckets may share a (sharded) chunk: a partial write is a read-modify-write, so serialize the writes
             with self._lock:
                 self.df_writer.write(start, table)
-        if codes is not None:
-            self._feature_index(start, g, codes)
 
-    def _feature_index(self, start: int, g: np.ndarray, codes: np.ndarray) -> None:
-        L = self.plan.L
-        rank = np.searchsorted(self.plan.band_base, g, side="right") - 1
-        fr = codes * (L + 1) + rank
-        # one entry per (feature, rank, tile) present
-        key_change = np.flatnonzero(np.diff(g, prepend=-1) | np.diff(fr, prepend=-1))
-        ent_fr = fr[key_change]
-        ent_tile = g[key_change] - self.plan.band_base[rank[key_change]]
-        ent_start = start + key_change
-        ent_end = np.append(ent_start[1:], start + len(g))
-        # ent_fr is non-decreasing (rows sorted by feature, then band): one group of entries per (feature, band)
-        last_of_group = np.append(ent_fr[1:] != ent_fr[:-1], True)
-        feature_all, r_all = np.divmod(ent_fr, L + 1)
-        level_all = L - r_all
-        with self._lock:
-            for level in np.unique(level_all):
-                sel = level_all == level
-                self._sparse[int(level)].append((feature_all[sel], ent_tile[sel], ent_start[sel]))
-                # the end of each (feature, band) range, marked with tile -1
-                end = sel & last_of_group
-                self._sparse[int(level)].append(
-                    (feature_all[end], np.full(int(end.sum()), -1, dtype=np.int64), ent_end[end])
-                )
+    def write_feature_index(self) -> None:
+        """Feature-major: F (``feature_offsets/0``) and E(l) (``feature_offsets/<l>``) follow from the counts.
 
-    def finalize_feature_index(self) -> None:
-        """Per band, CSR over the features of their non-empty tiles (RFC 3, "Feature index")."""
+        The rows of feature g are [F[g], F[g + 1]); those of level l are [F[g], E(l)[g]), the points of g with
+        p < P(l), since the rows of each feature are sorted by p (RFC 3, "Feature index").
+        """
         md = self.plan.metadata
         L = md.L
         fk = self.feature_key
         assert fk is not None
-        n_features = len(self.plan.categories[fk])
-        # start row of every (feature, rank) range, also the empty ones
-        cfr = self.plan.counts_fr[fk]
-        fr_start = (np.cumsum(cfr.ravel()) - cfr.ravel()).reshape(cfr.shape)
-        for level in range(md.n_levels):
-            r = L - level
-            parts = self._sparse[level]
-            if parts:
-                feats = np.concatenate([p[0] for p in parts])
-                tiles = np.concatenate([p[1] for p in parts])
-                rows = np.concatenate([p[2] for p in parts])
-            else:
-                feats = tiles = rows = np.empty(0, dtype=np.int64)
-            # order by feature, then the end markers (-1) last, then tile
-            order = np.lexsort((tiles, tiles < 0, feats))
-            feats, tiles, rows = feats[order], tiles[order], rows[order]
-            is_end = tiles < 0
-            nnz_per_feature = np.bincount(feats[~is_end], minlength=n_features)
-            feature_ptr = np.concatenate([[0], np.cumsum(nnz_per_feature)]).astype(np.int64)
-            # row_offsets: for feature f, entries feature_ptr[f] + f ... feature_ptr[f + 1] + f (inclusive): the
-            # start of each non-empty tile, then the end of the (feature, band) range
-            row_offsets = np.empty(len(tiles) - int(is_end.sum()) + n_features, dtype=np.int64)
-            # features without points in this band: a single entry, the row where their (empty) range would start
-            pos_end = feature_ptr[1:] + np.arange(n_features)
-            row_offsets[pos_end] = fr_start[:, r]
-            row_offsets[pos_end[feats[is_end]]] = rows[is_end]
-            mask = np.ones(len(row_offsets), dtype=bool)
-            mask[pos_end] = False
-            row_offsets[mask] = rows[~is_end]
-            g = self.offsets_group.require_group(str(level))
-            dtype = self.plan.offset_dtype
-            tile_dtype = np.int32 if md.levels[level].n_tiles < 2**31 else np.int64
-            _write_offsets(g, "feature_ptr", feature_ptr, dtype)
-            _write_offsets(g, "tile_ids", tiles[~is_end], tile_dtype)
-            _write_offsets(g, "row_offsets", row_offsets, dtype)
+        cfr = self.plan.counts_fr[fk]  # (n_features, L + 1), column r = L - band: coarsest band first
+        F = np.concatenate([[0], np.cumsum(cfr.sum(axis=1))]).astype(np.int64)
+        # points of g in the bands >= l, i.e. in the ranks 0 .. L - l
+        cum = np.cumsum(cfr, axis=1)
+        dtype = self.plan.offset_dtype
+        _write_offsets(self.offsets_group, "0", F, dtype)
+        for level in range(1, L + 1):
+            _write_offsets(self.offsets_group, str(level), F[:-1] + cum[:, L - level], dtype)
 
 
 def _compact_dictionaries(table: pa.Table) -> pa.Table:
@@ -571,7 +516,7 @@ def _output_schema(points: dd.DataFrame, plan: _Plan, drop: Sequence[str]) -> pa
     for c, cats in plan.categories.items():
         if c in meta.columns:
             meta[c] = meta[c].astype(pd.CategoricalDtype(cats))
-    meta[P_COLUMN] = pd.Series([], dtype=p_dtype(plan.metadata.p_bits))
+    meta[P_COLUMN] = pd.Series([], dtype=P_DTYPE)
     # the commonly projected columns first (RFC 3, "Order of the columns")
     first = [*plan.metadata.axes]
     first += [c for c in ("x", "y", "z") if c in meta.columns and c not in first]
@@ -587,7 +532,7 @@ def _to_table(df: pd.DataFrame, schema: pa.Schema, plan: _Plan, k: np.ndarray) -
         if c in df.columns:
             if not isinstance(df[c].dtype, pd.CategoricalDtype) or list(df[c].cat.categories) != cats:
                 df[c] = df[c].astype(str).astype(pd.CategoricalDtype(cats))
-    df[P_COLUMN] = k.astype(p_dtype(plan.metadata.p_bits))
+    df[P_COLUMN] = k.astype(P_DTYPE)
     t = pa.Table.from_pandas(df[schema.names], preserve_index=False)
     return t.cast(schema)
 
@@ -599,14 +544,12 @@ def write_points_spatial_index(
     storage: Storage = "parquet",
     axes: Sequence[str] | None = None,
     tiled_axes: Sequence[str] | None = None,
-    feature_keys: Sequence[str] | None = None,
+    feature_key: str | None = None,
     tile_size: float | Sequence[float] | None = None,
     origin: Sequence[float] | None = None,
     target_points_per_tile: int = 10_000,
     n_levels: int | None = None,
     P: Sequence[float] | None = None,
-    p_bits: int | None = None,
-    source_p_bits: int | None = None,
     seed: int = 0,
     rows_per_bucket: int = 20_000_000,
     row_group_min_rows: int = 250_000,
@@ -631,12 +574,10 @@ def write_points_spatial_index(
         All the spatial axes of the element (default: ``x``, ``y`` and ``z`` if present).
     tiled_axes
         The axes with more than one tile (default: ``x`` and ``y``); the others get a single tile.
+    feature_key
+        The feature column of the feature-major table (default: the ``feature_key`` of the element, if any).
     target_points_per_tile
         Target for the median number of points of the non-empty tiles of level 0.
-    p_bits
-        Precision of p (16, 24 or 32); default: 16, or more if the coarsest level needs it.
-    source_p_bits
-        Precision of an existing integer ``__spatialdata_p__`` column (default: 16 for uint16, 24 for uint32).
     row_group_min_rows, row_group_max_rows
         Parquet row groups hold several tiles (at least ``row_group_min_rows`` rows) and split larger tiles.
 
@@ -653,10 +594,9 @@ def write_points_spatial_index(
     if tiled_axes is None:
         tiled_axes = [a for a in ("x", "y") if a in axes]
     tiled_axes = list(tiled_axes)
-    if feature_keys is None:
-        fk = points.attrs.get("spatialdata_attrs", {}).get("feature_key")
-        feature_keys = [fk] if fk is not None else []
-    feature_keys = list(feature_keys)
+    if feature_key is None:
+        feature_key = points.attrs.get("spatialdata_attrs", {}).get("feature_key")
+    feature_keys = [feature_key] if feature_key is not None else []
     if zarr_chunk_length is None:
         zarr_chunk_length = target_points_per_tile
 
@@ -672,8 +612,7 @@ def write_points_spatial_index(
         target_points_per_tile,
         n_levels,
         P,
-        p_bits,
-        source_p_bits,
+        storage,
         seed,
         n_workers,
     )
@@ -681,7 +620,7 @@ def write_points_spatial_index(
     stats: dict[str, Any] = {"timings": dict(plan.timings), "n_rows": plan.n_rows, "n_levels": md.n_levels}
     log(
         f"{plan.n_rows:,} points, {md.n_levels} levels, level 0 grid {md.levels[0].grid_shape} of tile size "
-        f"{md.levels[0].tile_size}, p_bits {md.p_bits}"
+        f"{md.levels[0].tile_size}"
     )
 
     schema = _output_schema(points, plan, drop_columns)
@@ -707,7 +646,9 @@ def write_points_spatial_index(
     root_path = _local_path(group)
     tmp_root = Path(tempfile.mkdtemp(prefix="spatial_index_", dir=tmp_dir))
     stats["tmp_dir"] = str(tmp_root)
-    orders = [SPATIAL] + [f"feature/{fk}" for fk in feature_keys]
+    # the feature column of each order
+    order_fk: dict[str, str | None] = {SPATIAL: None, **{FEATURE: fk for fk in feature_keys}}
+    orders = list(order_fk)
     try:
         # pass C: scatter
         t0 = time.perf_counter()
@@ -715,16 +656,16 @@ def write_points_spatial_index(
 
         def scatter(i: int) -> int:
             df = _partition(points, i, in_columns)
-            k = _k(df, seed, i, md.p_bits, source_p_bits)
+            k = _k(df, seed, i)
             coords = df[axes].to_numpy(dtype=np.float64)
             rank, g = _bands_and_tiles(md, coords, k, plan.band_base)
             table = _to_table(df.drop(columns=[P_COLUMN], errors="ignore"), schema, plan, k)
             table = table.append_column(_G, pa.array(g)).append_column(_K, pa.array(k))
             for order in orders:
-                if order == SPATIAL:
+                fk = order_fk[order]
+                if fk is None:
                     bucket = bucket_of_g[g]
                 else:
-                    fk = order.split("/", 1)[1]
                     codes = _codes(df, fk, plan.categories[fk])
                     bucket = bucket_of_fr[fk][codes * (md.L + 1) + rank]
                 sort = np.argsort(bucket, kind="stable")
@@ -747,7 +688,7 @@ def write_points_spatial_index(
         # pass D: sort each bucket and write
         writers: dict[str, _OrderWriter] = {}
         for order in orders:
-            fk_or_none = None if order == SPATIAL else order.split("/", 1)[1]
+            fk_or_none = order_fk[order]
             og = group.require_group(order)
             writers[order] = _OrderWriter(
                 og,
@@ -767,7 +708,7 @@ def write_points_spatial_index(
 
         t0 = time.perf_counter()
         for order in orders:
-            fk = None if order == SPATIAL else order.split("/", 1)[1]
+            fk = order_fk[order]
             starts = bucket_start_t if fk is None else bucket_start_f[fk]
             n_b = len(starts) - 1
             log(f"sorting and writing {n_b} buckets of the {order} order")
@@ -785,7 +726,8 @@ def write_points_spatial_index(
                     codes = None
                 else:
                     codes_all = t.column(fk).combine_chunks().indices.to_numpy().astype(np.int64)
-                    idx = np.lexsort((kk, g, codes_all))
+                    # by feature, then p (no tiles: RFC 3, "Tile-major order and feature-major order")
+                    idx = np.lexsort((kk, codes_all))
                     codes = codes_all[idx]
                 t = t.take(pa.array(idx)).drop_columns([_G, _K]).cast(schema)
                 assert t.num_rows == starts[b + 1] - starts[b]
@@ -795,7 +737,7 @@ def write_points_spatial_index(
             with ThreadPoolExecutor(max(1, n_workers // 2)) as ex:
                 list(ex.map(sort_write, range(n_b)))
             if fk is not None:
-                writers[order].finalize_feature_index()
+                writers[order].write_feature_index()
             if storage == "parquet":
                 # the part files in order and the first row of each, so that a reader neither lists the directory
                 # nor opens the footers it does not need (the Parquet sidecar)

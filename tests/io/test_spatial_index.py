@@ -67,21 +67,23 @@ def test_build_and_query(sdata_path, storage):
     md = index.metadata
     assert md.levels[0].P == 1.0
     assert md.n_levels > 1
-    assert md.feature_keys == ("gene",)
+    assert md.feature_key == "gene"
+    assert md.version == f"0.1.0-draft+{storage}" and md.storage == storage
 
     # the element reads as a normal points element, with every point once and the column p
     sdata2 = read_zarr(path)
     pts = sdata2["transcripts"].compute()
     assert len(pts) == len(df)
     assert P_COLUMN in pts.columns
-    assert pts[P_COLUMN].dtype == np.uint16 and md.p_bits == 16
+    assert pts[P_COLUMN].dtype == np.uint16
     assert md.axes == ("x", "y", "z") and md.levels[0].grid_shape[2] == 1  # all axes, a single tile along z
     attrs = zarr.open_group(path / "points" / "transcripts").attrs.asdict()
     assert attrs["spatialdata_attrs"]["version"] == {"parquet": "0.3", "zarr": "0.3-experimental"}[storage]
     assert "spatial_index" in attrs
     # the same layout in both formats; Parquet adds the sidecar
     element = path / "points" / "transcripts"
-    assert (element / "spatial" / "tile_offsets").exists() and (element / "feature" / "gene" / "tile_offsets").exists()
+    assert (element / "spatial" / "tile_offsets").exists() and (element / "feature" / "feature_offsets").exists()
+    assert "p_bits" not in attrs["spatial_index"] and attrs["spatial_index"]["feature_key"] == "gene"
     assert (element / "spatial_index.parquet.json").exists() == (storage == "parquet")
     assert ("parquet" in attrs["spatial_index"]) == (storage == "parquet")
     # offsets: the smallest integer type
@@ -90,6 +92,24 @@ def test_build_and_query(sdata_path, storage):
     # tile-major order: sorted by band (coarsest first), tile, p
     band = md.band_of_k(pts[P_COLUMN].to_numpy())
     assert np.all(np.diff(-band) >= 0)
+
+    # feature-major order: sorted by feature, then p; F and E(l) delimit the features and their levels
+    fdf = index.table("gene").read_ranges(np.array([0]), np.array([len(df)]), ["gene", P_COLUMN])
+    fdf = fdf.to_pandas() if hasattr(fdf, "to_pandas") else fdf
+    cats = index.categories("gene")
+    codes = pd.Categorical(fdf["gene"].astype(str), categories=cats).codes.astype(np.int64)
+    k = fdf[P_COLUMN].to_numpy().astype(np.int64)
+    assert np.all(np.diff(codes) >= 0)
+    same = np.diff(codes) == 0
+    assert np.all(np.diff(k)[same] >= 0)
+    F = zarr.open_array(element / "feature" / "feature_offsets" / "0")[:]
+    assert len(F) == len(cats) + 1 and F[-1] == len(df)
+    np.testing.assert_array_equal(F[:-1], np.searchsorted(codes, np.arange(len(cats))))
+    for level in range(1, md.n_levels):
+        E = zarr.open_array(element / "feature" / "feature_offsets" / str(level))[:]
+        assert len(E) == len(cats)
+        expected_E = [F[g] + int(np.sum(k[F[g] : F[g + 1]] < md.levels[level].P * 2**16)) for g in range(len(cats))]
+        np.testing.assert_array_equal(E, expected_E)
 
     # all points at level 0
     full = index.query()
@@ -104,12 +124,12 @@ def test_build_and_query(sdata_path, storage):
     pts_box = pts[(pts.x >= lo[0]) & (pts.x <= hi[0]) & (pts.y >= lo[1]) & (pts.y <= hi[1])]
     for level in range(md.n_levels):
         ql = index.query(lo, hi, level=level)
-        expected = int((pts_box[P_COLUMN] < md.levels[level].P * 2**md.p_bits).sum())
+        expected = int((pts_box[P_COLUMN] < md.levels[level].P * 2**16).sum())
         assert len(ql) == expected
 
     # budget
     qb = index.query(lo, hi, budget=0.1)
-    assert len(qb) == int((pts_box[P_COLUMN] < 0.1 * 2**md.p_bits).sum())
+    assert len(qb) == int((pts_box[P_COLUMN] < 0.1 * 2**16).sum())
 
     # feature-major and tile-major give the same points
     genes = ["g0", "g7", "g29"]
@@ -120,20 +140,28 @@ def test_build_and_query(sdata_path, storage):
         a = a[key].sort_values(key).reset_index(drop=True)
         b = b[key].sort_values(key).reset_index(drop=True)
         pd.testing.assert_frame_equal(a, b, check_categorical=False)
-        expected = int(((pts_box[P_COLUMN] < md.levels[level].P * 2**md.p_bits) & pts_box.gene.isin(genes)).sum())
+        expected = int(((pts_box[P_COLUMN] < md.levels[level].P * 2**16) & pts_box.gene.isin(genes)).sum())
         assert len(a) == expected
-    # whole-dataset feature query (no box)
+    # whole-dataset feature query (no box): the feature-major table reads fewer rows
     a = index.query(features=["g3"])
     assert len(a) == int((df.gene == "g3").sum())
+    assert index.last_used_feature_index
+
+    # budget without reading p: about the same number of points
+    qa = index.query(lo, hi, budget=0.1, exact_budget=False)
+    assert abs(len(qa) - len(qb)) <= 0.2 * len(qb) + 20
+    qa = index.query(features=["g0"], budget=0.1, exact_budget=False)
+    n_g0 = int((df.gene == "g0").sum())
+    assert abs(len(qa) - 0.1 * n_g0) <= 0.2 * 0.1 * n_g0 + 20
 
 
 def test_rebuild_keeps_p(sdata_path):
     path, _ = sdata_path
     sdata = read_zarr(path)
-    build_points_spatial_index(sdata, "transcripts", target_points_per_tile=500, feature_keys=[])
+    build_points_spatial_index(sdata, "transcripts", target_points_per_tile=500)
     p1 = np.sort(read_zarr(path)["transcripts"][P_COLUMN].compute().to_numpy())
     sdata = read_zarr(path)
-    build_points_spatial_index(sdata, "transcripts", tile_size=37.0, storage="zarr", feature_keys=[])
+    build_points_spatial_index(sdata, "transcripts", tile_size=37.0, storage="zarr")
     p2 = np.sort(read_zarr(path)["transcripts"][P_COLUMN].compute().to_numpy())
     np.testing.assert_array_equal(p1, p2)
     index = read_points_spatial_index(path / "points" / "transcripts")
@@ -143,9 +171,23 @@ def test_rebuild_keeps_p(sdata_path):
 def test_band_boundaries():
     # p = P(l) exactly is NOT in level l (level l holds p < P(l))
     lv0 = LevelGrid((0.0, 0.0), (1.0, 1.0), (4, 4), 1.0)
-    md = SpatialIndexMetadata(axes=("x", "y"), levels=tuple(merge_rule(lv0)), p_bits=16)
+    md = SpatialIndexMetadata(axes=("x", "y"), levels=tuple(merge_rule(lv0)))
     t = md.thresholds()  # 65536, 16384, 4096
     k = np.array([0, 4095, 4096, 16383, 16384, 65535])
     np.testing.assert_array_equal(md.band_of_k(k), [2, 2, 1, 1, 0, 0])
     np.testing.assert_array_equal(md.band_of(k / 2**16), [2, 2, 1, 1, 0, 0])
     assert t[1] == 16384
+
+
+def test_metadata_version_suffix():
+    lv0 = LevelGrid((0.0, 0.0), (1.0, 1.0), (4, 4), 1.0)
+    for v in ("0.1.0-draft", "0.1.0-draft+csv", "0.2.0+parquet"):
+        with pytest.raises(ValueError, match="version"):
+            SpatialIndexMetadata(axes=("x", "y"), levels=(lv0,), version=v).validate()
+    md = SpatialIndexMetadata(axes=("x", "y"), levels=(lv0,), version="0.1.0-draft+zarr")
+    md.validate()
+    assert md.storage == "zarr"
+    assert SpatialIndexMetadata.from_dict(md.to_dict()) == md
+    # non-nested grids are allowed (RFC 3 no longer requires that the grids refine each other)
+    lv1 = LevelGrid((0.5, 0.0), (3.0, 3.0), (2, 2), 0.25)
+    SpatialIndexMetadata(axes=("x", "y"), levels=(lv0, lv1)).validate()

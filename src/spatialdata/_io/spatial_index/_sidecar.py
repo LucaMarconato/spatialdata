@@ -1,8 +1,8 @@
 """The metadata of the spatial index: ``spatial_index`` in ``zarr.json``, and the Parquet sidecar.
 
-- ``zarr.json``: the ``spatial_index`` Zarr convention (version, axes, feature keys, p_bits, levels, ...), the same in
-  both formats, plus, in Parquet only, ``"parquet": "spatial_index.parquet.json"``.
-- ``spatial_index.parquet.json`` (Parquet only): for each table (``spatial`` and ``feature/<key>``) its part files in
+- ``zarr.json``: the ``spatial_index`` Zarr convention (version with the storage suffix, axes, feature key, levels,
+  ...), the same in both formats, plus, in Parquet only, ``"parquet": "spatial_index.parquet.json"``.
+- ``spatial_index.parquet.json`` (RFC 3, Parquet only): for each table (``spatial`` and ``feature``) its part files in
   order (relative to the element), the first row of each (``first_row[i]`` is the first row of ``files[i]``; the last
   entry is the number of rows) and, for a feature-major table, the global category list (``categories``) whose
   codes the feature index uses. In Zarr the global list is the ``enum_values`` of the feature column.
@@ -19,6 +19,7 @@ import zarr
 
 from spatialdata._io.spatial_index._metadata import (
     PARQUET_SIDECAR,
+    SHAPES_SPATIAL_INDEX_CONVENTION,
     SPATIAL_INDEX_CONVENTION,
     SPATIAL_INDEX_KEY,
     SpatialIndexMetadata,
@@ -34,7 +35,7 @@ def write_spatial_index(element_path: Path, md: SpatialIndexMetadata, parquet_si
     group = zarr.open_group(element_path, mode="a")
     attrs = group.attrs.asdict()
     conventions = [c for c in attrs.get("zarr_conventions", []) if c.get("name") != SPATIAL_INDEX_KEY]
-    conventions.append(SPATIAL_INDEX_CONVENTION)
+    conventions.append(SHAPES_SPATIAL_INDEX_CONVENTION if md.is_shapes else SPATIAL_INDEX_CONVENTION)
     group.attrs.update({"zarr_conventions": conventions, SPATIAL_INDEX_KEY: md.to_dict()})
 
 

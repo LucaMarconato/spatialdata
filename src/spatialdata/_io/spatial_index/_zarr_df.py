@@ -100,8 +100,20 @@ def read_zarr_df(
     stop: int | None = None,
     columns: Sequence[str] | None = None,
     rows: np.ndarray | None = None,
+    ranges: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> pd.DataFrame:
-    """Read rows [start, stop) (or the given sorted row indices) of a ``df:`` group into pandas."""
+    """Read rows [start, stop), the given sorted row indices, or the row ranges ``ranges = (starts, stops)``.
+
+    Ranges are read as slices (whole chunks, one request per chunk), which is much faster than a coordinate selection
+    of the same rows.
+    """
+
+    def take(arr: Any) -> np.ndarray:
+        if ranges is not None:
+            parts = [arr[int(a) : int(b)] for a, b in zip(*ranges, strict=True)]
+            return np.concatenate(parts) if parts else arr[0:0]
+        return arr.get_coordinate_selection(rows) if rows is not None else arr[start:stop]
+
     attrs = group.attrs.asdict()
     if not _has_convention(attrs, DF_CONVENTION):
         raise ValueError("Not a df: group.")
@@ -114,11 +126,11 @@ def read_zarr_df(
             g_attrs = node.attrs.asdict()
             assert _has_convention(g_attrs, ENUM_CONVENTION)
             codes_arr = node[g_attrs["enum:codes"][0]]
-            codes = codes_arr.get_coordinate_selection(rows) if rows is not None else codes_arr[start:stop]
+            codes = take(codes_arr)
             cats = [str(v) for v in node["enum_values"][:]]
             out[name] = pd.Categorical.from_codes(codes, categories=cats)
         else:
-            out[name] = node.get_coordinate_selection(rows) if rows is not None else node[start:stop]
+            out[name] = take(node)
     return pd.DataFrame(out)
 
 

@@ -126,7 +126,7 @@ def build_points_spatial_index(
     storage: Storage = "parquet",
     axes: Sequence[str] | None = None,
     tiled_axes: Sequence[str] | None = None,
-    feature_keys: Sequence[str] | None = None,
+    feature_key: str | None = None,
     tile_size: float | Sequence[float] | None = None,
     target_points_per_tile: int = 10_000,
     n_levels: int | None = None,
@@ -152,15 +152,15 @@ def build_points_spatial_index(
         All the spatial axes of the element (the grid has all of them); default: ``x``, ``y`` and ``z`` if present.
     tiled_axes
         The axes with more than one tile; default ``("x", "y")``: a single tile along ``z`` (thin tissue).
-    feature_keys
-        Columns with a feature-major table; default: the element's feature key, if any. Pass ``[]`` for none.
+    feature_key
+        The column of the feature-major table; default: the element's feature key, if any.
     tile_size
         Tile size of level 0 along the tiled axes; default: chosen so that the median number of points of the
         non-empty tiles is about ``target_points_per_tile``.
     target_points_per_tile
         See "Choosing the tile size and the rates" in RFC 3.
     n_levels
-        Number of levels; default: merge until a single tile.
+        Number of levels; default: merge until P reaches 2^-12.
     seed
         Seed of the random priority p (ignored if the element already has ``__spatialdata_p__``).
     kwargs
@@ -186,7 +186,7 @@ def build_points_spatial_index(
         overwrite=True,
         axes=axes,
         tiled_axes=tiled_axes,
-        feature_keys=feature_keys,
+        feature_key=feature_key,
         tile_size=tile_size,
         target_points_per_tile=target_points_per_tile,
         n_levels=n_levels,

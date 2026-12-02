@@ -253,9 +253,9 @@ class ShapesFormatV03(FormatV05):
 class ShapesFormatV04(ShapesFormatV03):
     """Formatter for shapes.
 
-    0.4 adds the optional spatial index of RFC 4 (tiled shapes): rows sorted by the tile of their centroid, the
-    ``spatial_index`` convention (with the margin), ``tile_offsets`` and a multi-file ``shapes.parquet/`` with GeoArrow
-    geometry. An element without ``spatial_index`` is stored as in 0.3.
+    0.4 adds the optional spatial index of RFC 4 (tiled shapes): rows sorted by the tile of their centroid in a single
+    file ``spatial/shapes.parquet`` with GeoArrow geometry, the ``spatial_index`` convention, ``tile_offsets/0`` and
+    ``tile_bounds/0``. An element without ``spatial_index`` is stored as in 0.3.
     """
 
     @property
@@ -284,8 +284,8 @@ class PointsFormatV03(FormatV05, PointsAttrsMixinV01):
 
     0.3 adds the optional spatial index of RFC 3 (tiled and multiscale points): the ``spatial_index`` Zarr convention
     in the attributes of the element, a tile-major table (``points.parquet`` or ``spatial/points``, the ``df:``
-    convention) sorted by band and tile, the ``__spatialdata_p__`` column, the tile offsets and optional
-    feature-major tables. An element without ``spatial_index`` is stored as in 0.2.
+    convention) sorted by band and tile, the ``__spatialdata_p__`` column, the tile offsets and an optional
+    feature-major table with its feature index. An element without ``spatial_index`` is stored as in 0.2.
 
     This is the Parquet storage (the default of RFC 3); the Zarr storage is :class:`PointsFormatV03Experimental`.
     """

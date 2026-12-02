@@ -12,31 +12,33 @@ from typing import Any, Literal
 import numpy as np
 
 SPATIAL_INDEX_KEY = "spatial_index"
+# the version of the specification; the full version ends with the storage format: "0.1.0-draft+parquet"
 SPATIAL_INDEX_VERSION = "0.1.0-draft"
 SPATIAL_INDEX_SPEC_URL = "https://spatialdata-spec.scverse.org/rfcs/0003-tiled-points.html"
+SHAPES_SPATIAL_INDEX_SPEC_URL = "https://spatialdata-spec.scverse.org/rfcs/0004-tiled-shapes.html"
 SPATIAL_INDEX_CONVENTION = {
     "name": SPATIAL_INDEX_KEY,
     "spec_url": SPATIAL_INDEX_SPEC_URL,
     "description": "Tiled and multiscale points",
 }
+SHAPES_SPATIAL_INDEX_CONVENTION = {
+    "name": SPATIAL_INDEX_KEY,
+    "spec_url": SHAPES_SPATIAL_INDEX_SPEC_URL,
+    "description": "Tiled shapes",
+}
 P_COLUMN = "__spatialdata_p__"
-# p = k / 2**p_bits, stored as the unsigned integer k (uint16 for 16 bits, uint32 above)
-DEFAULT_P_BITS = 16
+# p = k / 2**16, stored as the uint16 k (RFC 3, "Priority")
+P_BITS = 16
+P_SCALE = 2.0**P_BITS
+P_DTYPE = np.uint16
 PARQUET_SIDECAR = "spatial_index.parquet.json"
 
 Storage = Literal["parquet", "zarr"]
 
 
-def p_dtype(p_bits: int) -> Any:
-    return np.uint16 if p_bits <= 16 else np.uint32
-
-
-def min_p_bits(P_min: float) -> int:
-    """The smallest of 16, 24, 32 bits such that the coarsest fraction is at least 2**(4 - bits)."""
-    for bits in (16, 24, 32):
-        if P_min >= 2.0 ** (4 - bits):
-            return bits
-    raise ValueError(f"The fraction {P_min} of the coarsest level is too small.")
+def versioned(storage: Storage, version: str = SPATIAL_INDEX_VERSION) -> str:
+    """The ``version`` of the metadata: the version of the specification with the storage format as a suffix."""
+    return f"{version}+{storage}"
 
 
 @dataclass(frozen=True)
@@ -46,19 +48,22 @@ class LevelGrid:
     origin: tuple[float, ...]
     tile_size: tuple[float, ...]
     grid_shape: tuple[int, ...]
-    P: float
+    # the fraction of the level (RFC 3); None for shapes (RFC 4), which are not sampled
+    P: float | None = None
 
     @property
     def n_tiles(self) -> int:
         return int(np.prod(self.grid_shape))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        d: dict[str, Any] = {
             "origin": [float(v) for v in self.origin],
             "tile_size": [float(v) for v in self.tile_size],
             "grid_shape": [int(v) for v in self.grid_shape],
-            "P": float(self.P),
         }
+        if self.P is not None:
+            d["P"] = float(self.P)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> LevelGrid:
@@ -66,7 +71,7 @@ class LevelGrid:
             origin=tuple(float(v) for v in d["origin"]),
             tile_size=tuple(float(v) for v in d["tile_size"]),
             grid_shape=tuple(int(v) for v in d["grid_shape"]),
-            P=float(d["P"]),
+            P=float(d["P"]) if "P" in d else None,
         )
 
     def tile_coords(self, coords: np.ndarray) -> np.ndarray:
@@ -100,18 +105,17 @@ class LevelGrid:
 
 @dataclass(frozen=True)
 class SpatialIndexMetadata:
-    """The ``spatial_index`` convention attributes of a points element."""
+    """The ``spatial_index`` convention attributes of a points (RFC 3) or shapes (RFC 4) element."""
 
     axes: tuple[str, ...]
     levels: tuple[LevelGrid, ...]
-    feature_keys: tuple[str, ...] = ()
-    version: str = SPATIAL_INDEX_VERSION
-    p_bits: int = DEFAULT_P_BITS
-    # RFC 4 (shapes): the largest overhang of a shape outside the tile of its centroid, per axis
-    margin: tuple[float, ...] | None = None
+    # the full version, with the storage format as a suffix
+    version: str = versioned("parquet")
+    # RFC 3: the feature column of the feature-major table (None: no feature-major table)
+    feature_key: str | None = None
     # RFC 4 (shapes): the table whose rows are in the order of the shapes
     table: str | None = None
-    # Parquet only: the path of the Parquet sidecar, relative to the element
+    # Parquet only (RFC 3): the path of the Parquet sidecar, relative to the element
     parquet: str | None = None
     # implementation-specific extras (not in the RFC); kept in a separate key so that they are easy to spot
     extra: dict[str, Any] = field(default_factory=dict)
@@ -124,16 +128,19 @@ class SpatialIndexMetadata:
     def L(self) -> int:
         return len(self.levels) - 1
 
+    @property
+    def storage(self) -> Storage:
+        return self.version.rsplit("+", 1)[1]  # type: ignore[return-value]
+
+    @property
+    def is_shapes(self) -> bool:
+        return self.levels[0].P is None
+
     def to_dict(self) -> dict[str, Any]:
-        d: dict[str, Any] = {
-            "version": self.version,
-            "axes": list(self.axes),
-            "feature_keys": list(self.feature_keys),
-            "p_bits": int(self.p_bits),
-            "levels": [lvl.to_dict() for lvl in self.levels],
-        }
-        if self.margin is not None:
-            d["margin"] = [float(v) for v in self.margin]
+        d: dict[str, Any] = {"version": self.version, "axes": list(self.axes)}
+        if self.feature_key is not None:
+            d["feature_key"] = self.feature_key
+        d["levels"] = [lvl.to_dict() for lvl in self.levels]
         if self.table is not None:
             d["table"] = self.table
         if self.parquet is not None:
@@ -147,10 +154,8 @@ class SpatialIndexMetadata:
         md = cls(
             axes=tuple(d["axes"]),
             levels=tuple(LevelGrid.from_dict(lvl) for lvl in d["levels"]),
-            feature_keys=tuple(d.get("feature_keys", [])),
             version=d["version"],
-            p_bits=int(d.get("p_bits", DEFAULT_P_BITS)),
-            margin=tuple(float(v) for v in d["margin"]) if "margin" in d else None,
+            feature_key=d.get("feature_key"),
             table=d.get("table"),
             parquet=d.get("parquet"),
             extra=dict(d.get("spatialdata_extra", {})),
@@ -159,35 +164,41 @@ class SpatialIndexMetadata:
         return md
 
     def validate(self) -> None:
-        if self.version != SPATIAL_INDEX_VERSION:
-            raise ValueError(f"Unsupported spatial_index version {self.version!r}; expected {SPATIAL_INDEX_VERSION!r}.")
+        base, _, storage = self.version.partition("+")
+        if base != SPATIAL_INDEX_VERSION or storage not in ("parquet", "zarr"):
+            raise ValueError(
+                f"Unsupported spatial_index version {self.version!r}; expected {SPATIAL_INDEX_VERSION!r} followed by "
+                "'+parquet' or '+zarr'."
+            )
+        if (self.parquet is not None) and storage != "parquet":
+            raise ValueError("spatial_index: 'parquet' (the Parquet sidecar) is only allowed in the Parquet format.")
         if len(self.levels) == 0:
             raise ValueError("spatial_index: at least level 0 must be present.")
         d = len(self.axes)
         for lvl in self.levels:
             if not (len(lvl.origin) == len(lvl.tile_size) == len(lvl.grid_shape) == d):
                 raise ValueError("spatial_index: origin, tile_size and grid_shape must have one entry per axis.")
-        if self.levels[0].P != 1.0:
-            raise ValueError("spatial_index: P of level 0 must be 1.")
         Ps = [lvl.P for lvl in self.levels]
-        if any(b >= a for a, b in zip(Ps[:-1], Ps[1:], strict=True)):
+        if all(P is None for P in Ps):
+            # shapes (RFC 4): a single level, not sampled
+            if len(self.levels) != 1:
+                raise ValueError("spatial_index: shapes have a single level.")
+            return
+        if any(P is None for P in Ps):
+            raise ValueError("spatial_index: P must be given for every level (points) or for none (shapes).")
+        if Ps[0] != 1.0:
+            raise ValueError("spatial_index: P of level 0 must be 1.")
+        if any(b >= a for a, b in zip(Ps[:-1], Ps[1:], strict=True)):  # type: ignore[operator]
             raise ValueError("spatial_index: the fractions P must strictly decrease with the level.")
-        for fine, coarse in zip(self.levels[:-1], self.levels[1:], strict=True):
-            if not refines(fine, coarse):
-                raise ValueError("spatial_index: the grid of each level must refine the grid of the next level.")
-        if self.p_bits not in (16, 24, 32):
-            raise ValueError("spatial_index: p_bits must be 16, 24 or 32.")
-        if Ps[-1] < 2.0 ** (4 - self.p_bits):
-            raise ValueError(f"spatial_index: P of the coarsest level must be at least 2^(4 - p_bits) = {2.0 ** (4 - self.p_bits)}.")
-        if self.margin is not None and len(self.margin) != d:
-            raise ValueError("spatial_index: margin must have one entry per axis.")
+        if self.thresholds()[-1] < 1:
+            raise ValueError(f"spatial_index: P of the coarsest level must be at least 2^-16, got {Ps[-1]}.")
 
     def thresholds(self) -> np.ndarray:
-        """P(l) * 2**p_bits, the bounds of k of each level (k < threshold)."""
-        return np.asarray([lvl.P for lvl in self.levels], dtype=np.float64) * 2.0**self.p_bits
+        """P(l) * 2**16, the bounds of k of each level (k < threshold)."""
+        return np.asarray([lvl.P for lvl in self.levels], dtype=np.float64) * P_SCALE
 
     def band_of_k(self, k: np.ndarray) -> np.ndarray:
-        """Band of each p = k / 2**p_bits: the largest l with k < P(l) * 2**p_bits."""
+        """Band of each p = k / 2**16: the largest l with k < P(l) * 2**16."""
         t = self.thresholds()
         return (np.searchsorted(-t, -np.asarray(k, dtype=np.float64), side="left") - 1).astype(np.int64)
 
@@ -201,26 +212,9 @@ class SpatialIndexMetadata:
         """The coarsest level l with P(l) >= b (see "Reading with a budget")."""
         level = 0
         for i, lvl in enumerate(self.levels):
-            if lvl.P >= b:
+            if lvl.P is not None and lvl.P >= b:
                 level = i
         return level
-
-
-def refines(fine: LevelGrid, coarse: LevelGrid, rtol: float = 1e-9) -> bool:
-    """Whether every tile of ``fine`` lies inside a single tile of ``coarse``."""
-    for o_f, s_f, n_f, o_c, s_c, n_c in zip(
-        fine.origin, fine.tile_size, fine.grid_shape, coarse.origin, coarse.tile_size, coarse.grid_shape, strict=True
-    ):
-        ratio = s_c / s_f
-        if abs(ratio - round(ratio)) > rtol * max(1.0, ratio):
-            return False
-        shift = (o_f - o_c) / s_c
-        # the boundaries of the coarse tiles must be boundaries of fine tiles
-        if abs((o_f - o_c) / s_f - round((o_f - o_c) / s_f)) > rtol * max(1.0, abs(shift)):
-            return False
-        if o_c > o_f + rtol * abs(s_f) or o_c + s_c * n_c < o_f + s_f * n_f - rtol * abs(s_f):
-            return False
-    return True
 
 
 def merge_rule(level0: LevelGrid, n_levels: int | None = None) -> list[LevelGrid]:

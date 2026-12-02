@@ -1,13 +1,13 @@
-"""Spatial index of shapes (RFC 4: tiled and multiscale shapes), experimental.
+"""Spatial index of shapes (RFC 4: tiled shapes), experimental.
 
-The shapes are sorted by the tile of their centroid on a grid of their own (as in RFC 3, a single level), the geometry
-is written as GeoArrow, the largest overhang of a shape outside its tile (the margin) is recorded in
-``spatial_index``, and the table annotating the shapes can be reordered to the same row order, with the expression
-matrix as CSR (``X``) and CSC (``layers["X_csc"]``). Layout as in RFC 3::
+The shapes are sorted by the tile of their centroid on a grid of their own (as in RFC 3, a single level, without P),
+the geometry is written as GeoArrow, the bounding box of the shapes of each tile is recorded in ``tile_bounds/0``, and
+the table annotating the shapes can be reordered to the same row order, with the expression matrix as CSR (``X``) and
+CSC (``layers["X_csc"]``). Layout::
 
-    <element>/spatial/shapes.parquet/        rows sorted by tile, GeoArrow
-    <element>/spatial/tile_offsets/0         tile index
-    <element>/spatial_index.parquet.json     part files in order, first rows
+    <element>/spatial/shapes.parquet         a single file, rows sorted by tile, GeoArrow
+    <element>/spatial/tile_offsets/0         tile index (as in RFC 3)
+    <element>/spatial/tile_bounds/0          (n_tiles, 2, n_axes): min, then max, of the shapes of each tile; NaN if empty
 """
 
 from __future__ import annotations
@@ -27,8 +27,8 @@ import zarr
 from anndata import AnnData
 from scipy import sparse
 
-from spatialdata._io.spatial_index._build import _part_name, _row_groups, _write_offsets
-from spatialdata._io.spatial_index._metadata import LevelGrid, SpatialIndexMetadata
+from spatialdata._io.spatial_index._build import _row_groups, _write_offsets
+from spatialdata._io.spatial_index._metadata import LevelGrid, SpatialIndexMetadata, versioned
 from spatialdata._io.spatial_index._read import _ParquetTable
 
 if TYPE_CHECKING:
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 CSC_LAYER = "X_csc"
 MIN_FRACTION_WITHIN_TILE = 0.5
+# RFC 4, "File layout": row groups of about 10,000 shapes, starting at the start of a tile
+ROW_GROUP_ROWS = 10_000
 
 
 def _centroids_and_bboxes(shapes: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -59,35 +61,19 @@ def fraction_within_tile(c: np.ndarray, bmin: np.ndarray, bmax: np.ndarray, grid
 
 def _grid(origin: np.ndarray, s: float, c: np.ndarray) -> LevelGrid:
     n = np.floor((c.max(axis=0) - origin) / s).astype(np.int64) + 1
-    return LevelGrid(tuple(origin.tolist()), (float(s),) * len(origin), tuple(int(v) for v in n), 1.0)
+    return LevelGrid(tuple(origin.tolist()), (float(s),) * len(origin), tuple(int(v) for v in n))
 
 
 def choose_shapes_grid(
     c: np.ndarray,
     bmin: np.ndarray,
     bmax: np.ndarray,
-    nest_with: LevelGrid | None = None,
     min_fraction: float = MIN_FRACTION_WITHIN_TILE,
 ) -> tuple[LevelGrid, float]:
     """The grid of the shapes: the smallest tile size such that ``min_fraction`` of them lie within their tile.
 
-    With ``nest_with`` (the level-0 grid of the points of the same dataset), the tile size is that of a level of the
-    points' merge rule (a power of 2 times its tile size) and the origin is aligned with it, so that each tile of the
-    shapes is a union of tiles of the points (RFC 4, "Spatial order"); the grid of the shapes covers its own bounding
-    box (the origin is shifted by whole tiles of the points if needed).
+    The grid is the shapes' own (RFC 4, "Spatial order"), independent of the grid of any points element.
     """
-    if nest_with is not None:
-        s0 = float(nest_with.tile_size[0])
-        o_p = np.asarray(nest_with.origin[: c.shape[1]], dtype=np.float64)
-        for k in range(0, 16):
-            s = s0 * 2**k
-            shift = np.maximum(np.ceil((o_p - c.min(axis=0)) / s), 0)
-            o = o_p - shift * s
-            grid = _grid(o, s, c)
-            f = fraction_within_tile(c, bmin, bmax, grid)
-            if f >= min_fraction:
-                return grid, f
-        return grid, f
     o = np.floor(c.min(axis=0))
     size = np.median(np.max(bmax - bmin, axis=1))
     s = float(size)
@@ -100,15 +86,26 @@ def choose_shapes_grid(
     return grid, f
 
 
+def tile_bounds(tile_sorted: np.ndarray, bmin: np.ndarray, bmax: np.ndarray, n_tiles: int) -> np.ndarray:
+    """(n_tiles, 2, n_axes): the bounding box of the shapes of each tile (rows sorted by tile); NaN if empty."""
+    d = bmin.shape[1]
+    out = np.full((n_tiles, 2, d), np.nan, dtype=np.float64)
+    if len(tile_sorted) == 0:
+        return out
+    starts = np.flatnonzero(np.diff(tile_sorted, prepend=-1))
+    tiles = tile_sorted[starts]
+    out[tiles, 0] = np.minimum.reduceat(bmin, starts, axis=0)
+    out[tiles, 1] = np.maximum.reduceat(bmax, starts, axis=0)
+    return out
+
+
 def write_shapes_with_spatial_index(
     shapes: gpd.GeoDataFrame,
     path: str | Path,
     *,
     grid: LevelGrid | None = None,
-    nest_with: LevelGrid | None = None,
     geometry_encoding: str = "geoarrow",
-    row_group_min_rows: int = 65_536,
-    row_group_max_rows: int = 262_144,
+    row_group_rows: int = ROW_GROUP_ROWS,
     overwrite: bool = False,
     table: str | None = None,
 ) -> tuple[SpatialIndexMetadata, np.ndarray]:
@@ -117,10 +114,10 @@ def write_shapes_with_spatial_index(
     Parameters
     ----------
     grid
-        Grid to use; default: chosen by :func:`choose_shapes_grid` (rule of thumb of RFC 4, nested with ``nest_with``
-        if given).
-    nest_with
-        Level-0 grid of the points of the same dataset, to nest the grid of the shapes with it.
+        Grid to use; default: chosen by :func:`choose_shapes_grid` (rule of thumb of RFC 4).
+    row_group_rows
+        Target number of shapes per row group; a row group starts at the start of a tile, holds whole tiles until it
+        reaches this number, and a tile larger than twice this number is split.
     table
         Name of the table whose rows are (or will be) in the order of the shapes, recorded in ``spatial_index``.
 
@@ -143,7 +140,7 @@ def write_shapes_with_spatial_index(
         shutil.rmtree(path)
     c, bmin, bmax = _centroids_and_bboxes(shapes)
     if grid is None:
-        grid, fraction = choose_shapes_grid(c, bmin, bmax, nest_with)
+        grid, fraction = choose_shapes_grid(c, bmin, bmax)
     else:
         fraction = fraction_within_tile(c, bmin, bmax, grid)
     if fraction < MIN_FRACTION_WITHIN_TILE:
@@ -153,12 +150,10 @@ def write_shapes_with_spatial_index(
             UserWarning,
             stacklevel=2,
         )
-    margin = np.maximum((c - bmin).max(axis=0), (bmax - c).max(axis=0))
     md = SpatialIndexMetadata(
         axes=("x", "y"),
         levels=(grid,),
-        feature_keys=(),
-        margin=tuple(float(v) for v in margin),
+        version=versioned("parquet"),
         table=table,
         extra={"fraction_within_tile": fraction},
     )
@@ -171,8 +166,8 @@ def write_shapes_with_spatial_index(
     _ensure_parent_group(path)
     group = zarr.open_group(path, mode="w", zarr_format=3)
     spatial = group.require_group("spatial")
-    table_dir = path / "spatial" / "shapes.parquet"
-    table_dir.mkdir(parents=True)
+    table_file = path / "spatial" / "shapes.parquet"
+    table_file.parent.mkdir(parents=True, exist_ok=True)
     transforms = sorted_shapes.attrs.get(TRANSFORM_KEY)
     gdf = gpd.GeoDataFrame(sorted_shapes, geometry="geometry")
     gdf.attrs = {}
@@ -188,13 +183,17 @@ def write_shapes_with_spatial_index(
     names = ["geometry"] + [n for n in arrow.schema.names if n != "geometry"]
     arrow = arrow.select(names)
     boundaries = np.flatnonzero(np.diff(tile_sorted, prepend=-1))
-    groups = _row_groups(boundaries, len(gdf), row_group_min_rows, row_group_max_rows)
-    name = _part_name(0)
-    with pq.ParquetWriter(table_dir / name, arrow.schema, compression="zstd") as w:
+    groups = _row_groups(boundaries, len(gdf), row_group_rows, 2 * row_group_rows)
+    # a single file (RFC 4, "File layout"): the offsets are row numbers of this file, no Parquet sidecar
+    with pq.ParquetWriter(table_file, arrow.schema, compression="zstd") as w:
         for a, b in groups:
             w.write_table(arrow.slice(a, b - a), row_group_size=b - a)
     offs = np.concatenate([[0], np.cumsum(np.bincount(tile_sorted, minlength=grid.n_tiles))])
     _write_offsets(spatial.require_group("tile_offsets"), "0", offs, np.int32 if len(gdf) < 2**31 else np.int64)
+    bounds = tile_bounds(tile_sorted, bmin[order], bmax[order], grid.n_tiles)
+    spatial.require_group("tile_bounds").create_array(
+        "0", data=bounds, chunks=(max(1, min(grid.n_tiles, 65536)), 2, bounds.shape[2]), overwrite=True
+    )
 
     fmt = ShapesFormatV04()
     _write_metadata(
@@ -206,8 +205,7 @@ def write_shapes_with_spatial_index(
     if transforms is None:
         transforms = _get_transformations(shapes)
     overwrite_coordinate_transformations_non_raster(group=group, axes=get_axes_names(shapes), transformations=transforms)
-    sidecar = {"tables": {"spatial": {"files": [f"spatial/shapes.parquet/{name}"], "first_row": [0, len(gdf)]}}}
-    write_spatial_index(path, md, sidecar)
+    write_spatial_index(path, md, None)
     return md, order
 
 
@@ -235,7 +233,6 @@ def build_shapes_spatial_index(
     shapes_name: str,
     *,
     table_name: str | None = None,
-    nest_with_points: str | None = None,
     grid: LevelGrid | None = None,
     add_csc: bool = True,
 ) -> ShapesSpatialIndex:
@@ -247,14 +244,10 @@ def build_shapes_spatial_index(
         Table annotating the shapes (its ``region`` must be the shapes element; making sure of it is the user's
         responsibility, RFC 4). Its rows are reordered to the order of the shapes, so that the tile offsets also
         slice the table, and, with ``add_csc``, a CSC copy of ``X`` is added.
-    nest_with_points
-        An indexed points element of the same dataset: the grid of the shapes is nested with its grid (RFC 4,
-        "Spatial order"). Otherwise the grid is chosen for the shapes alone.
     grid
         Grid to use instead.
     """
     from spatialdata._io.io_shapes import _read_shapes
-    from spatialdata._io.spatial_index import PointsSpatialIndex
     from spatialdata.models import TableModel
 
     if sdata.path is None:
@@ -269,11 +262,8 @@ def build_shapes_spatial_index(
                 f"The table {table_name!r} annotates {regions}, not {shapes_name!r}: RFC 4 applies only to a table "
                 "that annotates the shapes."
             )
-    nest_grid = None
-    if nest_with_points is not None:
-        nest_grid = PointsSpatialIndex(root / "points" / nest_with_points).metadata.levels[0]
     tmp = root / "shapes" / f"{shapes_name}.__spatial_index_tmp__"
-    write_shapes_with_spatial_index(shapes, tmp, grid=grid, nest_with=nest_grid, overwrite=True, table=table_name)
+    write_shapes_with_spatial_index(shapes, tmp, grid=grid, overwrite=True, table=table_name)
     final = root / "shapes" / shapes_name
     shutil.rmtree(final)
     tmp.rename(final)
@@ -306,15 +296,12 @@ class ShapesSpatialIndex:
         self.storage_options = storage_options
         self.path = Path(path) if self.fs is None else None
         g = self._open(self.url)
-        self.metadata, sidecar = read_metadata(self.url, self.fs)
-        self.margin = np.asarray(self.metadata.margin or (0.0, 0.0), dtype=np.float64)
+        self.metadata, _ = read_metadata(self.url, self.fs)
         self.offsets = g["spatial"]["tile_offsets"]["0"]
-        assert sidecar is not None
-        entry = sidecar["tables"]["spatial"]
-        files = [f"{self.url}/{f}" for f in entry["files"]]
-        self.table = _ParquetTable(
-            [Path(f) for f in files] if self.fs is None else files, np.asarray(entry["first_row"]), self.fs
-        )
+        # small (one box per tile): read whole, once
+        self.tile_bounds = np.asarray(g["spatial"]["tile_bounds"]["0"][:], dtype=np.float64)
+        f = f"{self.url}/spatial/shapes.parquet"
+        self.table = _ParquetTable([Path(f)] if self.fs is None else [f], None, self.fs)
         if table_path is None and self.metadata.table is not None:
             table_path = f"{self.url.rsplit('/', 2)[0]}/tables/{self.metadata.table}"
         self.table_path = str(table_path) if table_path is not None else None
@@ -334,9 +321,11 @@ class ShapesSpatialIndex:
         return self._table_group
 
     def row_ranges(self, box_min: Sequence[float], box_max: Sequence[float]) -> tuple[np.ndarray, np.ndarray]:
-        lo = np.asarray(box_min, np.float64) - self.margin
-        hi = np.asarray(box_max, np.float64) + self.margin
-        tiles = self.metadata.levels[0].tiles_in_box(lo, hi)
+        lo = np.asarray(box_min, np.float64)
+        hi = np.asarray(box_max, np.float64)
+        # the tiles whose bounds meet the box (NaN, an empty tile, meets nothing)
+        b = self.tile_bounds
+        tiles = np.flatnonzero(np.all((b[:, 0] <= hi) & (b[:, 1] >= lo), axis=1))
         if len(tiles) == 0:
             return np.empty(0, np.int64), np.empty(0, np.int64)
         o = self.offsets.get_coordinate_selection(np.concatenate([tiles, tiles + 1])).astype(np.int64)

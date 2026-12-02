@@ -36,8 +36,8 @@ if TYPE_CHECKING:
 
 CSC_LAYER = "X_csc"
 MIN_FRACTION_WITHIN_TILE = 0.5
-# RFC 4, "File layout": row groups of about 10,000 shapes, starting at the start of a tile
-ROW_GROUP_ROWS = 10_000
+# RFC 4, "File layout": row groups of about 5,000 shapes, starting at the start of a tile
+ROW_GROUP_ROWS = 5_000
 
 
 def _centroids_and_bboxes(shapes: gpd.GeoDataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
